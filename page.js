@@ -1,180 +1,190 @@
-// Выполняется в контексте страницы (world: MAIN), чтобы иметь доступ к API плеера YouTube.
-// Хранилище недоступно отсюда — общаемся с bridge.js через window.postMessage.
 (() => {
   'use strict';
+
   if (window.__ytResumeLoaded) return;
   window.__ytResumeLoaded = true;
 
-  const TAG = 'ytresume';
-  const TICK_MS = 500;          // частота опроса плеера
-  const SAVE_EVERY_MS = 2000;   // как часто сохранять во время воспроизведения
-  const MIN_POS = 5;            // не сохраняем первые секунды
+  const MESSAGE_TAG = 'ytresume';
+  const POLL_INTERVAL_MS = 500;
+  const SAVE_INTERVAL_MS = 2000;
   const BRIDGE_TIMEOUT_MS = 3000;
+  const RESTORE_SETTLE_MS = 1500;
+  const MIN_POSITION_SEC = 5;
+  const MIN_SAVE_DELTA_SEC = 0.5;
+  const RESTORE_TOLERANCE_SEC = 3;
   const MAX_SEEK_ATTEMPTS = 4;
+  const PlayerState = { ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3 };
+  const STARTED_STATES = [PlayerState.PLAYING, PlayerState.PAUSED, PlayerState.BUFFERING];
 
-  // Видео считается досмотренным, если до конца осталось меньше 20 с (или 10% для коротких).
-  const isFinished = (t, d) => d - t < Math.min(20, d * 0.1);
+  let session = null;
 
-  let cur = null;        // состояние текущего видео
-  let lastSentAt = 0;
-  let lastSentT = -1;
-  let lastState = null;
-  let forceSave = false;
+  const isFinished = (position, duration) => duration - position < Math.min(20, duration * 0.1);
 
-  const post = (msg) => window.postMessage({ source: TAG, dir: 'toBridge', ...msg }, location.origin);
+  const isAdPlaying = (player) =>
+    player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting');
 
-  // Ответ bridge.js с сохранённой позицией.
-  window.addEventListener('message', (e) => {
-    if (e.source !== window) return;
-    const m = e.data;
-    if (!m || m.source !== TAG || m.dir !== 'toPage' || m.type !== 'saved') return;
-    if (!cur || cur.id !== m.id || !cur.pending) return;
-    cur.pending = false;
-    cur.target = typeof m.t === 'number' && m.t >= MIN_POS ? m.t : null;
-  });
+  const isVideoPage = () =>
+    location.pathname === '/watch' || /^\/(embed|live)\//.test(location.pathname);
 
-  function pathOk() {
-    const p = location.pathname;
-    return p === '/watch' || p.startsWith('/embed/') || p.startsWith('/live/');
+  const sendToBridge = (message) =>
+    window.postMessage({ source: MESSAGE_TAG, dir: 'toBridge', ...message }, location.origin);
+
+  function findPlayer() {
+    const player =
+      document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+    return typeof player?.getVideoData === 'function' ? player : null;
   }
 
-  function urlVideoId() {
-    const u = new URL(location.href);
-    if (u.pathname === '/watch') return u.searchParams.get('v');
-    const m = u.pathname.match(/^\/(?:embed|live)\/([\w-]{11})/);
-    return m ? m[1] : null;
+  function hasPlayerCaughtUpWithUrl(playerVideoId) {
+    if (location.pathname !== '/watch') return true;
+    return new URLSearchParams(location.search).get('v') === playerVideoId;
   }
 
-  function getPlayer() {
-    const p = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
-    return p && typeof p.getVideoData === 'function' ? p : null;
+  function getTimestampFromUrl() {
+    const query = new URLSearchParams(location.search);
+    const hashTimestamp = location.hash.match(/[#&]t=([^&]+)/)?.[1];
+    return query.get('t') ?? query.get('start') ?? query.get('time_continue') ?? hashTimestamp ?? null;
   }
 
-  function isAd(player) {
-    return player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting');
-  }
+  function isFirstOpenOfTimestampedLink(videoId) {
+    const timestamp = getTimestampFromUrl();
+    if (timestamp === null) return false;
 
-  // Явный таймкод в ссылке (&t=, &start=, #t=) уважаем — но только при первом открытии.
-  // При перезагрузке той же вкладки (sessionStorage помнит) восстанавливаем свою позицию.
-  function isExplicitStart(id) {
-    const u = new URL(location.href);
-    const hashT = (u.hash.match(/[#&]t=([^&]+)/) || [])[1];
-    const t = u.searchParams.get('t') ?? u.searchParams.get('start') ?? u.searchParams.get('time_continue') ?? hashT;
-    if (t == null) return false;
-    const key = `${TAG}:seen:${id}:${t}`;
+    const openedLinkKey = `${MESSAGE_TAG}:seen:${videoId}:${timestamp}`;
     try {
-      if (sessionStorage.getItem(key)) return false;
-      sessionStorage.setItem(key, '1');
-    } catch { /* storage недоступен — считаем таймкод явным */ }
+      if (sessionStorage.getItem(openedLinkKey)) return false;
+      sessionStorage.setItem(openedLinkKey, '1');
+    } catch {
+      return true;
+    }
     return true;
   }
 
-  function restoreStep(player, t, state) {
-    if (cur.pending) {
-      if (Date.now() - cur.requestedAt < BRIDGE_TIMEOUT_MS) return;
-      cur.pending = false; // bridge не ответил — работаем без восстановления
-    }
-    if (cur.target == null || cur.explicit) {
-      cur.restored = true;
-      return;
-    }
-    // Ждём, пока плеер реально начнёт воспроизведение (или будет на паузе после старта).
-    if (![1, 2, 3].includes(state)) return;
-
-    // Перематываем только вперёд: если плеер уже дальше (например, мини-плеер), не трогаем.
-    if (t >= cur.target - 3) {
-      if (!cur.okSince) cur.okSince = Date.now();
-      else if (Date.now() - cur.okSince > 1500) cur.restored = true; // позиция «устоялась»
-      return;
-    }
-    cur.okSince = 0;
-    if (cur.attempts >= MAX_SEEK_ATTEMPTS) {
-      cur.restored = true;
-      return;
-    }
-    cur.attempts++;
-    player.seekTo(cur.target, true);
+  function startSession(videoId) {
+    session = {
+      videoId,
+      startedAt: Date.now(),
+      isAwaitingSavedPosition: true,
+      savedPosition: null,
+      shouldKeepUrlTimestamp: isFirstOpenOfTimestampedLink(videoId),
+      isRestoreDone: false,
+      seekAttempts: 0,
+      reachedSavedPositionAt: null,
+      isFinishReported: false,
+      lastSavedAt: 0,
+      lastSavedPosition: -1,
+      lastPlayerState: null,
+    };
+    sendToBridge({ type: 'get', id: videoId });
   }
 
-  function tick() {
-    const player = getPlayer();
-    if (!player || !pathOk()) {
-      cur = null;
-      return;
-    }
-    if (isAd(player)) return;
-
-    let data;
-    try { data = player.getVideoData(); } catch { return; }
-    const id = data && data.video_id;
-    if (!id) return;
-
-    // При SPA-переходе URL меняется раньше плеера — ждём, пока они совпадут.
-    if (location.pathname === '/watch' && urlVideoId() !== id) {
-      cur = null;
-      return;
-    }
-    if (data.isLive) return;
-
-    const d = player.getDuration();
-    const t = player.getCurrentTime();
-    const state = player.getPlayerState(); // -1 не начато, 0 конец, 1 играет, 2 пауза, 3 буфер, 5 готово
-    if (!(d > 0) || !isFinite(d)) return;
-
-    if (!cur || cur.id !== id) {
-      cur = {
-        id,
-        pending: true,
-        requestedAt: Date.now(),
-        target: null,
-        attempts: 0,
-        okSince: 0,
-        restored: false,
-        finished: false,
-        explicit: isExplicitStart(id),
-      };
-      lastSentAt = 0;
-      lastSentT = -1;
-      lastState = null;
-      post({ type: 'get', id });
-      return;
-    }
-
-    if (!cur.restored) {
-      restoreStep(player, t, state);
-      return;
-    }
-
-    if (state === 0 || isFinished(t, d)) {
-      if (!cur.finished) {
-        cur.finished = true;
-        post({ type: 'finish', id });
-      }
-      lastState = state;
-      return;
-    }
-    cur.finished = false;
-
-    const now = Date.now();
-    const justPaused = state === 2 && lastState !== 2;
-    lastState = state;
-    if (t < MIN_POS) return;
-
-    const due = now - lastSentAt >= SAVE_EVERY_MS && Math.abs(t - lastSentT) >= 0.5;
-    if (due || justPaused || forceSave) {
-      forceSave = false;
-      lastSentAt = now;
-      lastSentT = t;
-      post({ type: 'save', id, t, d });
+  function receiveSavedPosition({ id: videoId, t: position }) {
+    if (session?.videoId !== videoId || !session.isAwaitingSavedPosition) return;
+    session.isAwaitingSavedPosition = false;
+    if (typeof position === 'number' && position >= MIN_POSITION_SEC) {
+      session.savedPosition = position;
     }
   }
 
-  setInterval(tick, TICK_MS);
+  function continueRestoring(player, { position, playerState }) {
+    if (session.isAwaitingSavedPosition) {
+      if (Date.now() - session.startedAt < BRIDGE_TIMEOUT_MS) return;
+      session.isAwaitingSavedPosition = false;
+    }
+
+    if (session.savedPosition === null || session.shouldKeepUrlTimestamp) {
+      session.isRestoreDone = true;
+      return;
+    }
+
+    if (!STARTED_STATES.includes(playerState)) return;
+
+    const hasReachedSavedPosition = position >= session.savedPosition - RESTORE_TOLERANCE_SEC;
+    if (hasReachedSavedPosition) {
+      session.reachedSavedPositionAt ??= Date.now();
+      session.isRestoreDone = Date.now() - session.reachedSavedPositionAt > RESTORE_SETTLE_MS;
+      return;
+    }
+
+    session.reachedSavedPositionAt = null;
+    if (session.seekAttempts >= MAX_SEEK_ATTEMPTS) {
+      session.isRestoreDone = true;
+      return;
+    }
+    session.seekAttempts++;
+    player.seekTo(session.savedPosition, true);
+  }
+
+  function reportFinishOnce() {
+    if (session.isFinishReported) return;
+    session.isFinishReported = true;
+    sendToBridge({ type: 'finish', id: session.videoId });
+  }
+
+  function trackProgress({ position, duration, playerState }, { saveImmediately }) {
+    const wasJustPaused =
+      playerState === PlayerState.PAUSED && session.lastPlayerState !== PlayerState.PAUSED;
+    session.lastPlayerState = playerState;
+
+    if (playerState === PlayerState.ENDED || isFinished(position, duration)) {
+      reportFinishOnce();
+      return;
+    }
+    session.isFinishReported = false;
+
+    if (position < MIN_POSITION_SEC) return;
+
+    const isPeriodicSaveDue =
+      Date.now() - session.lastSavedAt >= SAVE_INTERVAL_MS &&
+      Math.abs(position - session.lastSavedPosition) >= MIN_SAVE_DELTA_SEC;
+    if (!isPeriodicSaveDue && !wasJustPaused && !saveImmediately) return;
+
+    session.lastSavedAt = Date.now();
+    session.lastSavedPosition = position;
+    sendToBridge({ type: 'save', id: session.videoId, t: position, d: duration });
+  }
+
+  function pollPlayer({ saveImmediately = false } = {}) {
+    const player = findPlayer();
+    if (!player || !isVideoPage()) {
+      session = null;
+      return;
+    }
+    if (isAdPlaying(player)) return;
+
+    const { video_id: videoId, isLive } = player.getVideoData() ?? {};
+    if (!videoId) return;
+    if (!hasPlayerCaughtUpWithUrl(videoId)) {
+      session = null;
+      return;
+    }
+    if (isLive) return;
+
+    const playback = {
+      position: player.getCurrentTime(),
+      duration: player.getDuration(),
+      playerState: player.getPlayerState(),
+    };
+    const hasKnownDuration = playback.duration > 0 && Number.isFinite(playback.duration);
+    if (!hasKnownDuration) return;
+
+    if (session?.videoId !== videoId) {
+      startSession(videoId);
+    } else if (!session.isRestoreDone) {
+      continueRestoring(player, playback);
+    } else {
+      trackProgress(playback, { saveImmediately });
+    }
+  }
+
+  window.addEventListener('message', ({ source, data }) => {
+    const isFromBridge = source === window && data?.source === MESSAGE_TAG && data.dir === 'toPage';
+    if (isFromBridge && data.type === 'saved') receiveSavedPosition(data);
+  });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') {
-      forceSave = true;
-      tick();
-    }
+    if (document.visibilityState === 'hidden') pollPlayer({ saveImmediately: true });
   });
+
+  setInterval(pollPlayer, POLL_INTERVAL_MS);
 })();

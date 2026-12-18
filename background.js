@@ -1,20 +1,21 @@
-// Периодическая чистка хранилища: старые записи и переполнение.
-const MAX_AGE_MS = 180 * 24 * 60 * 60 * 1000; // 180 дней
-const MAX_ITEMS = 3000;
+const POSITION_KEY_PREFIX = 'v:';
+const MAX_AGE_DAYS = 180;
+const MAX_SAVED_VIDEOS = 3000;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
-async function cleanup() {
-  const all = await chrome.storage.local.get(null);
-  const now = Date.now();
-  const entries = Object.entries(all)
-    .filter(([k]) => k.startsWith('v:'))
-    .sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
+async function removeStalePositions() {
+  const storedItems = await chrome.storage.local.get(null);
+  const oldestAllowedTimestamp = Date.now() - MAX_AGE_DAYS * MS_PER_DAY;
 
-  const toRemove = entries
-    .filter(([, v], i) => i >= MAX_ITEMS || now - (v.ts || 0) > MAX_AGE_MS)
-    .map(([k]) => k);
+  const staleKeys = Object.entries(storedItems)
+    .filter(([key]) => key.startsWith(POSITION_KEY_PREFIX))
+    .map(([key, { ts: savedAt = 0 }]) => ({ key, savedAt }))
+    .sort((a, b) => b.savedAt - a.savedAt)
+    .filter(({ savedAt }, index) => index >= MAX_SAVED_VIDEOS || savedAt < oldestAllowedTimestamp)
+    .map(({ key }) => key);
 
-  if (toRemove.length) await chrome.storage.local.remove(toRemove);
+  if (staleKeys.length) await chrome.storage.local.remove(staleKeys);
 }
 
-chrome.runtime.onStartup.addListener(cleanup);
-chrome.runtime.onInstalled.addListener(cleanup);
+chrome.runtime.onStartup.addListener(removeStalePositions);
+chrome.runtime.onInstalled.addListener(removeStalePositions);
