@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "YouTube Resume",
   "version": "1.1.0",
-  "description": "Запоминает позицию просмотра YouTube-видео и продолжает с неё после перезагрузки вкладки или перезапуска браузера.",
+  "description": "Remembers your position in YouTube videos and resumes from it after a tab reload or browser restart.",
   "permissions": ["storage"],
   "background": {
     "service_worker": "background.js"

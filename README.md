@@ -1,39 +1,39 @@
 # YouTube Resume
 
-Расширение Chrome, которое запоминает позицию просмотра каждого YouTube-видео и продолжает
-воспроизведение с неё после перезагрузки вкладки, повторного открытия или перезапуска браузера.
+A Chrome extension that remembers where you stopped in each YouTube video and resumes playback from that position
+after you reload the tab, reopen the video, or restart the browser.
 
-## Установка
+## Installation
 
-1. Скачайте проект: **Code → Download ZIP** и распакуйте, либо клонируйте репозиторий. Папку потом не удаляйте и не
-   перемещайте: Chrome загружает расширение прямо из неё.
-2. Откройте `chrome://extensions`.
-3. Включите **Режим разработчика** (переключатель справа вверху).
-4. Нажмите **Загрузить распакованное расширение** и выберите папку с `manifest.json`.
-5. Обновите уже открытые вкладки YouTube (на них расширение начнёт работать после перезагрузки).
+1. Download the project: **Code → Download ZIP** and unpack it, or clone the repository. Don't delete or move the folder
+   afterwards: Chrome loads the extension directly from it.
+2. Open `chrome://extensions`.
+3. Turn on **Developer mode** (the toggle in the top right corner).
+4. Click **Load unpacked** and select the folder that contains `manifest.json`.
+5. Reload any YouTube tabs that are already open (the extension starts working in them only after a reload).
 
-После правки файлов нажмите ⟳ на карточке расширения в `chrome://extensions` и обновите вкладки YouTube.
+After editing the files, click ⟳ on the extension's card in `chrome://extensions` and reload your YouTube tabs.
 
-## Как работает
+## How it works
 
-| Файл | Роль |
+| File | Role |
 |---|---|
-| `page.js` | Работает в контексте страницы и через API плеера (`getVideoData`, `getCurrentTime`, `seekTo`) следит за видео. |
-| `bridge.js` | Content script: хранит позиции в `chrome.storage.local`, при закрытии вкладки дописывает последнюю позицию. |
-| `background.js` | При запуске браузера удаляет записи старше 180 дней и держит не больше 3000 видео. |
+| `page.js` | Runs in the page context and tracks the video through the player API (`getVideoData`, `getCurrentTime`, `seekTo`). |
+| `bridge.js` | Content script: stores positions in `chrome.storage.local` and saves the latest position when the tab closes. |
+| `background.js` | On browser startup, removes entries older than 180 days and keeps at most 3000 videos. |
 
-Интерфейса нет: расширение работает молча. Чтобы выключить его, используйте переключатель в `chrome://extensions`.
+There is no UI: the extension works silently. To turn it off, use its toggle in `chrome://extensions`.
 
-Правила:
-- позиция сохраняется каждые 2 с, сразу при паузе и при уходе со вкладки;
-- во время рекламы ничего не сохраняется и не восстанавливается;
-- позиция досмотренного видео (последние ~20 с) забывается — в следующий раз оно начнётся сначала;
-- прямые эфиры, Shorts и превью при наведении игнорируются;
-- ссылка с таймкодом (`&t=…`) при первом открытии выполняется как есть; при перезагрузке той же вкладки
-  восстанавливается ваша позиция;
-- перемотка только вперёд: если плеер уже дальше сохранённой точки, он её не трогает.
+Rules:
+- the position is saved every 2 seconds, immediately on pause, and when you leave the tab;
+- nothing is saved or restored while an ad is playing;
+- the position of a finished video (the last ~20 seconds) is forgotten, so next time it starts from the beginning;
+- live streams, Shorts, and hover previews are ignored;
+- a link with a timestamp (`&t=…`) is respected the first time you open it; when you reload the same tab,
+  your own position is restored;
+- it only seeks forward: if the player is already past the saved position, it is left alone.
 
-## Ограничения
+## Limitations
 
-- Если вы ушли со страницы видео, а оно продолжает играть в мини-плеере, позиция в это время не сохраняется.
-- Расширение опирается на внутренний API плеера YouTube; если YouTube его изменит, может потребоваться правка `page.js`.
+- If you leave the video page while the video keeps playing in the miniplayer, the position is not saved during that time.
+- The extension relies on YouTube's internal player API; if YouTube changes it, `page.js` may need an update.
